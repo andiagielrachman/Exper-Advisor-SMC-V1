@@ -21,22 +21,6 @@ enum ENUM_SMC_TREND
    SMC_TREND_BEAR   = 2    // Bearish structure (LH + LL)
   };
 
-//--- swing point classification
-enum ENUM_SWING_TYPE
-  {
-   SWING_NONE = 0,
-   SWING_HIGH = 1,
-   SWING_LOW  = 2
-  };
-
-//--- market structure events
-enum ENUM_SMC_EVENT
-  {
-   SMC_EVENT_NONE = 0,
-   SMC_EVENT_BOS  = 1,     // Break of Structure (trend continuation)
-   SMC_EVENT_CHOCH= 2      // Change of Character (possible reversal)
-  };
-
 //--- signal bias produced by the strategy
 enum ENUM_SMC_SIGNAL
   {
@@ -52,62 +36,6 @@ enum ENUM_SMC_SETUP
    SMC_SETUP_OB     = 1,   // Order Block retest
    SMC_SETUP_FVG    = 2,   // Fair Value Gap fill
    SMC_SETUP_BOTH   = 3    // OB and FVG overlapping (strongest)
-  };
-
-//--- liquidity sweep classification
-enum ENUM_SWEEP_SIDE
-  {
-   SWEEP_NONE = 0,
-   SWEEP_HIGH = 1,         // swept a previous high (bearish intent)
-   SWEEP_LOW  = 2          // swept a previous low (bullish intent)
-  };
-
-//+------------------------------------------------------------------+
-//| A single confirmed swing point                                   |
-//+------------------------------------------------------------------+
-struct SMC_Swing
-  {
-   datetime time;
-   double   price;
-   int      bar;            // bar index (series) where the swing was confirmed
-   ENUM_SWING_TYPE type;
-  };
-
-//+------------------------------------------------------------------+
-//| Structure event (BOS / CHoCH)                                    |
-//+------------------------------------------------------------------+
-struct SMC_StructureEvent
-  {
-   datetime        time;
-   double          level;   // broken swing level
-   ENUM_SMC_EVENT  event;
-   ENUM_SMC_TREND  trend;   // trend *after* the event
-   bool            valid;
-  };
-
-//+------------------------------------------------------------------+
-//| Order Block                                                    |
-//+------------------------------------------------------------------+
-struct SMC_OrderBlock
-  {
-   double   high;
-   double   low;
-   datetime time;
-   bool     bullish;        // demand OB (last down candle before up move)
-   bool     mitigated;      // already tapped after creation
-   double   origin;         // close of the displacement candle
-  };
-
-//+------------------------------------------------------------------+
-//| Fair Value Gap                                                 |
-//+------------------------------------------------------------------+
-struct SMC_Fvg
-  {
-   double   upper;
-   double   lower;
-   datetime time;
-   bool     bullish;        // bullish FVG (support) / bearish FVG (resistance)
-   bool     filled;
   };
 
 //+------------------------------------------------------------------+

@@ -145,6 +145,35 @@ bool CSmcTrade::HasTradedToday(const string symbol) const
   }
 
 //+------------------------------------------------------------------+
+//| A position is considered partially closed once a deal with this   |
+//| position id was already booked as an "out by" deal.               |
+//+------------------------------------------------------------------+
+bool CSmcTrade::AlreadyPartiallyClosed(const ulong ticket) const
+  {
+   if(ticket == 0)
+      return false;
+
+   if(!HistorySelectByPosition(ticket))
+      return false;
+
+   int deals = HistoryDealsTotal();
+   int outs  = 0;
+
+   for(int i = 0; i < deals; i++)
+     {
+      ulong deal = HistoryDealGetTicket(i);
+      if(deal == 0)
+         continue;
+      if(HistoryDealGetInteger(deal, DEAL_ENTRY) == DEAL_ENTRY_OUT ||
+         HistoryDealGetInteger(deal, DEAL_ENTRY) == DEAL_ENTRY_OUT_BY)
+         outs++;
+     }
+
+   // the position is still open, so any OUT deal means a partial close
+   return (outs > 0);
+  }
+
+//+------------------------------------------------------------------+
 //| Execute a validated plan (limit or market)                        |
 //+------------------------------------------------------------------+
 bool CSmcTrade::OpenFromPlan(const string symbol, const ENUM_TIMEFRAMES tf,
@@ -268,6 +297,25 @@ void CSmcTrade::ManageOpenPositions(void)
            {
             if(m_trade.PositionModify(ticket, be, tp))
                SmcLog(StringFormat("%s: SL moved to break-even", symbol));
+           }
+        }
+
+      // partial profit at +1R
+      if(InpUsePartialClose && rMultiple >= 1.0 && !AlreadyPartiallyClosed(ticket))
+        {
+         double volume = PositionGetDouble(POSITION_VOLUME);
+         double minLot = SymbolInfoDouble(symbol, SYMBOL_VOLUME_MIN);
+         double step   = SymbolInfoDouble(symbol, SYMBOL_VOLUME_STEP);
+         double part   = CSmcRisk::NormalizeLot(symbol, volume * (InpPartialPercent / 100.0));
+
+         if(step <= 0.0)
+            step = 0.01;
+
+         if(part >= minLot && (volume - part) >= minLot &&
+            MathAbs(volume - part - MathRound((volume - part) / step) * step) < step * 0.5)
+           {
+            if(m_trade.PositionClosePartial(ticket, part))
+               SmcLog(StringFormat("%s: partial close %.2f lots at 1R", symbol, part));
            }
         }
 

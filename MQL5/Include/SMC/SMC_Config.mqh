@@ -19,25 +19,47 @@ enum ENUM_TP_MODE
    TP_LIQUIDITY = 1        // Next liquidity pool / swing
   };
 
+//--- LuxAlgo port: order block volatility filter
+enum ENUM_LUX_OB_FILTER
+  {
+   LUX_OB_ATR = 0,         // ATR (ta.atr(200))
+   LUX_OB_CMR = 1          // Cumulative Mean Range
+  };
+
+//--- LuxAlgo port: order block mitigation source
+enum ENUM_LUX_MITIGATION
+  {
+   LUX_MITIGATION_CLOSE   = 0,   // Close
+   LUX_MITIGATION_HIGHLOW = 1    // High/Low
+  };
+
 //====================== SYMBOLS & TIMEFRAME ======================
 input group           "=== Symbols ==="
 input string          InpSymbols              = "XAUUSD,EURUSD,BTCUSD";   // Symbols (comma separated)
 input ENUM_TIMEFRAMES InpSignalTF             = PERIOD_M15;               // Signal timeframe
 
-input group           "=== Market Structure ==="
-input int             InpSwingLookback        = 5;      // Bars each side to confirm a swing (>=2)
-input int             InpStructureDepth       = 200;    // Bars scanned for BOS/CHoCH
-input bool            InpRequireChoch         = true;   // Only trade after a CHoCH confirmation
+input group           "=== LuxAlgo SMC Core ==="
+input int             InpLuxSwingLength        = 50;   // Swing structure length (Pine swingsLength)
+input int             InpLuxInternalLength     = 5;    // Internal structure length
+input int             InpLuxEqualLength        = 3;    // Equal high/low bars confirmation
+input double          InpLuxEqualThreshold     = 0.1;  // Equal high/low threshold (x ATR, 0..0.5)
+input bool            InpLuxConfluenceFilter   = false;// Internal structure confluence filter
+input int             InpLuxScanBars           = 1500; // Bars rebuilt per refresh
 
-input group           "=== Order Blocks & FVG ==="
-input bool            InpUseOrderBlocks       = true;   // Detect order blocks
-input bool            InpUseFvg               = true;   // Detect fair value gaps
-input double          InpMinDisplacement      = 1.2;    // Min displacement (x ATR) to form OB/FVG
-input int             InpMaxZoneAge           = 100;    // Max age of an OB/FVG in bars
+input group           "=== Order Blocks & FVG (LuxAlgo) ==="
+input bool            InpLuxUseOrderBlocks     = true; // Use order blocks for entries
+input bool            InpLuxUseSwingOb         = true; // Swing order blocks
+input bool            InpLuxUseInternalOb      = true; // Internal order blocks
+input ENUM_LUX_OB_FILTER  InpLuxObFilter       = LUX_OB_ATR;             // Order block filter
+input ENUM_LUX_MITIGATION InpLuxMitigation     = LUX_MITIGATION_HIGHLOW; // Mitigation source
+input bool            InpLuxUseFvg             = true;  // Fair value gaps as entry zones
+input bool            InpLuxFvgAutoThreshold   = true;  // Auto threshold for FVG
+input bool            InpLuxPreferOb           = true;  // Prefer OB over FVG when both exist
 
-input group           "=== Liquidity ==="
-input bool            InpUseLiquiditySweep    = true;   // Require a liquidity sweep at the zone
-input int             InpLiquidityLookback    = 40;     // Bars scanned for equal highs/lows
+input group           "=== Confluence Filters ==="
+input bool            InpRequireChoch          = true;  // Only trade after a CHoCH confirmation
+input bool            InpUsePremiumDiscount    = true;  // Long in discount, short in premium
+input int             InpMaxEventBars          = 30;    // Max bars since the structure event
 
 input group           "=== Risk Management ==="
 input double          InpRiskPercent          = 1.0;    // Risk per trade (% of equity)
@@ -54,6 +76,8 @@ input double          InpTrailStartR          = 1.0;    // Start trailing at thi
 input double          InpTrailAtr             = 1.5;    // Trailing distance (x ATR)
 input bool            InpBreakEvenAt1R        = true;   // Move SL to entry at 1R
 input bool            InpCloseOnOppositeChoch = true;   // Close position on opposite CHoCH
+input bool            InpUsePartialClose      = true;   // Take partial profit at 1R
+input double          InpPartialPercent       = 40.0;   // % of volume closed at 1R
 
 input group           "=== Execution ==="
 input long            InpMagic                = 20261210; // Magic number
@@ -75,15 +99,29 @@ input bool            InpTradeFridayLastHour  = false; // Allow trades on Friday
 input group           "=== Filters ==="
 input bool            InpUseSpreadFilter      = true;
 input double          InpMaxSpreadPoints      = 50;   // Skip entry if spread wider
-input bool            InpUseNewsFilter        = false; // Placeholder (manual news pause)
 
-input group           "=== Alerts & Chart ==="
-input bool            InpDrawZones            = true; // Draw OB/FVG rectangles
-input bool            InpDrawStructure        = true; // Draw swing labels & lines
+input group           "=== Alerts ==="
 input bool            InpAlertPopup           = true;
 input bool            InpAlertPush            = false;
 input bool            InpAlertSound           = false;
 input string          InpSoundFile            = "alert.wav";
+
+input group           "=== Chart (LuxAlgo style) ==="
+input bool            InpDrawZones            = true;   // Draw order blocks & FVG
+input bool            InpDrawStructure        = true;   // Draw strong/weak levels & last BOS/CHoCH
+input bool            InpDrawPremiumDiscount  = false;  // Draw premium/discount zones
+input int             InpLuxMaxSwingOb        = 5;      // Swing order blocks to draw
+input int             InpLuxMaxInternalOb     = 5;      // Internal order blocks to draw
+input color           InpColorBullStructure   = clrMediumSeaGreen; // Bullish structure
+input color           InpColorBearStructure   = clrCrimson;        // Bearish structure
+input color           InpColorSwingBullOb     = clrRoyalBlue;      // Swing bullish OB
+input color           InpColorSwingBearOb     = clrFireBrick;      // Swing bearish OB
+input color           InpColorInternalBullOb  = clrDodgerBlue;     // Internal bullish OB
+input color           InpColorInternalBearOb  = clrIndianRed;      // Internal bearish OB
+input color           InpColorBullFvg         = clrLimeGreen;      // Bullish FVG
+input color           InpColorBearFvg         = clrRed;            // Bearish FVG
+input color           InpColorPremium         = clrCrimson;        // Premium zone
+input color           InpColorDiscount        = clrMediumSeaGreen; // Discount zone
 
 input group           "=== Logging ==="
 input bool            InpVerboseLog           = true;
@@ -125,7 +163,7 @@ int ParseSymbolList(const string csv)
   }
 
 //+------------------------------------------------------------------+
-//| Quick check for the "trade this symbol" flag                     |
+//| Session / calendar helpers                                       |
 //+------------------------------------------------------------------+
 class SMC_Config
   {

@@ -1,7 +1,10 @@
 //+------------------------------------------------------------------+
 //|                                                  SMC_Strategy.mqh|
-//|  Confluence engine: structure + OB/FVG + liquidity -> trade plan  |
-//|                              Exper-Advisor-SMC-V1                |
+//|  Trading engine built on the LuxAlgo SMC port:                   |
+//|  structure event -> OB/FVG zone -> premium/discount -> plan      |
+//|                                                                  |
+//|  Zone concepts ported from "Smart Money Concepts [LuxAlgo]"       |
+//|  (c) LuxAlgo, CC BY-NC-SA 4.0                                     |
 //+------------------------------------------------------------------+
 #property copyright "Exper-Advisor-SMC-V1"
 
@@ -11,9 +14,7 @@
 #include <SMC/SMC_Types.mqh>
 #include <SMC/SMC_Config.mqh>
 #include <SMC/SMC_Utils.mqh>
-#include <SMC/SMC_Structure.mqh>
-#include <SMC/SMC_Zones.mqh>
-#include <SMC/SMC_Liquidity.mqh>
+#include <SMC/SMC_LuxAlgo.mqh>
 #include <SMC/SMC_Risk.mqh>
 
 //+------------------------------------------------------------------+
@@ -24,15 +25,13 @@ class CSmcStrategy
 private:
    string           m_symbol;
    ENUM_TIMEFRAMES  m_tf;
-
-   CSmcStructure    m_structure;
-   CSmcZones        m_zones;
-   CSmcLiquidity    m_liquidity;
+   CSmcLuxAlgo      m_smc;
 
    double           m_atr;
-   datetime         m_lastBar;
 
-   bool             ZoneInvalidated(const double refPrice, const bool bullish);
+   bool             TryBuildPlan(const LuxEvent &ev, SMC_TradePlan &plan);
+   bool             ZoneStillValid(const bool bullish, const double entryZoneLow,
+                                   const double entryZoneHigh) const;
 
 public:
                      CSmcStrategy(void);
@@ -40,25 +39,22 @@ public:
 
    bool              Init(const string symbol, const ENUM_TIMEFRAMES tf);
    bool              Refresh(void);
+   bool              Evaluate(SMC_TradePlan &plan);
 
-   bool              Evaluate(SMC_TradePlan &plan);   // full confluence check
+   int               Trend(void)      const { return m_smc.SwingTrend(); }
+   int               InternalTrend(void) const { return m_smc.InternalTrend(); }
+   double            Atr(void)        const { return m_atr; }
+   string            Symbol(void)     const { return m_symbol; }
+   ENUM_TIMEFRAMES   Timeframe(void)  const { return m_tf; }
 
-   ENUM_SMC_TREND    Trend(void) const { return m_structure.Trend(); }
-   double            Atr(void)   const { return m_atr; }
-   string            Symbol(void) const { return m_symbol; }
-   ENUM_TIMEFRAMES   Timeframe(void) const { return m_tf; }
-
-   CSmcStructure    *Structure(void) { return &m_structure; }
-   CSmcZones        *Zones(void)     { return &m_zones; }
-   CSmcLiquidity    *Liquidity(void) { return &m_liquidity; }
+   CSmcLuxAlgo      *Smc(void) { return &m_smc; }
   };
 
 //+------------------------------------------------------------------+
 CSmcStrategy::CSmcStrategy(void):
    m_symbol(""),
    m_tf(PERIOD_CURRENT),
-   m_atr(0.0),
-   m_lastBar(0)
+   m_atr(0.0)
   {
   }
 
@@ -68,13 +64,7 @@ bool CSmcStrategy::Init(const string symbol, const ENUM_TIMEFRAMES tf)
    m_symbol = symbol;
    m_tf     = tf;
 
-   if(!m_structure.Init(symbol, tf, InpSwingLookback))
-      return false;
-
-   if(!m_zones.Init(symbol, tf))
-      return false;
-
-   if(!m_liquidity.Init(symbol, tf))
+   if(!m_smc.Init(symbol, tf, InpLuxScanBars))
       return false;
 
    return true;
@@ -83,79 +73,209 @@ bool CSmcStrategy::Init(const string symbol, const ENUM_TIMEFRAMES tf)
 //+------------------------------------------------------------------+
 bool CSmcStrategy::Refresh(void)
   {
-   m_atr = SmcAtr(m_symbol, m_tf, 14, 1);
-   if(m_atr <= 0.0)
-      return false;
-
-   // price data must be synchronised before indicators are trusted
-   if(Bars(m_symbol, m_tf) < InpStructureDepth)
+   if(Bars(m_symbol, m_tf) < 300)
      {
-      SmcLog(StringFormat("%s: not enough bars yet (%d)", m_symbol, Bars(m_symbol, m_tf)));
+      SmcLog(StringFormat("%s: waiting for history (%d bars)", m_symbol, Bars(m_symbol, m_tf)));
       return false;
      }
 
-   if(!m_structure.Refresh(InpStructureDepth))
+   if(!m_smc.Refresh())
       return false;
 
-   if(!m_zones.Refresh())
-      return false;
+   m_atr = m_smc.AtrMeasure();
+   if(m_atr <= 0.0)
+      m_atr = SmcAtr(m_symbol, m_tf, 14, 1);
 
-   if(!m_liquidity.Refresh())
-      return false;
-
-   return true;
+   return (m_atr > 0.0);
   }
 
 //+------------------------------------------------------------------+
-//| Is the chosen zone already consumed by the current price?         |
+//| Zone is dead when price already closed through it                 |
 //+------------------------------------------------------------------+
-bool CSmcStrategy::ZoneInvalidated(const double refPrice, const bool bullish)
+bool CSmcStrategy::ZoneStillValid(const bool bullish, const double entryZoneLow,
+                                  const double entryZoneHigh) const
   {
    MqlRates rates[];
    if(!SmcCopyRates(m_symbol, m_tf, 3, rates))
-      return true;
+      return false;
 
    double close1 = rates[1].close;
 
-   // For a demand zone we do not want price already trading far below it
    if(bullish)
-     {
-      SMC_OrderBlock ob;
-      SMC_Fvg        fvg;
-      bool           hasOb = false, hasFvg = false;
-
-      if(!m_zones.FindBullEntry(refPrice, ob, fvg, hasOb, hasFvg))
-         return true;
-
-      double floor = (hasOb ? ob.low : DBL_MAX);
-      if(hasFvg)
-         floor = MathMin(floor, fvg.lower);
-
-      if(close1 < floor - m_atr * 0.5)
-         return true;   // zone violated, setup dead
-     }
+      return (close1 > entryZoneLow - m_atr * 0.5);
    else
-     {
-      SMC_OrderBlock ob;
-      SMC_Fvg        fvg;
-      bool           hasOb = false, hasFvg = false;
-
-      if(!m_zones.FindBearEntry(refPrice, ob, fvg, hasOb, hasFvg))
-         return true;
-
-      double ceiling = (hasOb ? ob.high : -DBL_MAX);
-      if(hasFvg)
-         ceiling = MathMax(ceiling, fvg.upper);
-
-      if(close1 > ceiling + m_atr * 0.5)
-         return true;
-     }
-
-   return false;
+      return (close1 < entryZoneHigh + m_atr * 0.5);
   }
 
 //+------------------------------------------------------------------+
-//| Full confluence evaluation for the current bar                    |
+//| Turn one structure event into a trade plan                        |
+//+------------------------------------------------------------------+
+bool CSmcStrategy::TryBuildPlan(const LuxEvent &ev, SMC_TradePlan &plan)
+  {
+   bool bullish = (ev.bias == LUX_BULLISH);
+
+   //--- 1. CHoCH requirement -------------------------------------
+   if(InpRequireChoch && !ev.isChoch)
+      return false;
+
+   //--- 2. premium / discount filter -----------------------------
+   MqlRates rates[];
+   if(!SmcCopyRates(m_symbol, m_tf, 3, rates))
+      return false;
+
+   double close1 = rates[1].close;
+
+   if(InpUsePremiumDiscount)
+     {
+      if(bullish && !m_smc.IsInDiscount(close1))
+         return false;
+      if(!bullish && !m_smc.IsInPremium(close1))
+         return false;
+     }
+
+   //--- 3. entry zone: order block, otherwise FVG ----------------
+   LuxOrderBlock ob;
+   LuxFvg        fvg;
+   bool          hasOb  = false;
+   bool          hasFvg = false;
+
+   int bias = (bullish ? LUX_BULLISH : LUX_BEARISH);
+
+   if(InpLuxUseOrderBlocks)
+     {
+      if(InpLuxUseSwingOb)
+         hasOb = m_smc.NearestOrderBlock(bias, close1, ob, false);
+
+      if(!hasOb && InpLuxUseInternalOb)
+         hasOb = m_smc.NearestOrderBlock(bias, close1, ob, true);
+     }
+
+   if(InpLuxUseFvg)
+      hasFvg = m_smc.NearestFvg(bias, close1, fvg);
+
+   if(!hasOb && !hasFvg)
+      return false;
+
+   //--- 4. geometry ---------------------------------------------
+   double zoneLow  = 0.0;
+   double zoneHigh = 0.0;
+   double entry    = 0.0;
+   bool   useOb    = hasOb;
+
+   if(hasOb && hasFvg && !InpLuxPreferOb)
+      useOb = false;
+
+   if(useOb)
+     {
+      zoneLow  = ob.barLow;
+      zoneHigh = ob.barHigh;
+      // entry at the proximal edge of the block
+      entry    = (bullish ? ob.barHigh : ob.barLow);
+      plan.setup = SMC_SETUP_OB;
+     }
+   else
+     {
+      zoneLow  = fvg.bottom;
+      zoneHigh = fvg.top;
+      entry    = (bullish ? fvg.top : fvg.bottom);
+      plan.setup = SMC_SETUP_FVG;
+     }
+
+   //--- invalidate degenerate zones (high volatility parsed bars) -
+   double zoneSize = MathAbs(zoneHigh - zoneLow);
+   if(zoneSize <= 0.0)
+      return false;
+
+   // never chase: if price already passed the entry, use market
+   if(bullish && entry > close1)
+      return false;
+   if(!bullish && entry < close1)
+      return false;
+
+   if(!ZoneStillValid(bullish, zoneLow, zoneHigh))
+      return false;
+
+   //--- 5. stops -------------------------------------------------
+   double buffer = m_atr * InpSlBufferAtr;
+   double sl     = (bullish ? zoneLow - buffer : zoneHigh + buffer);
+   double risk   = MathAbs(entry - sl);
+
+   if(risk < m_atr * 0.10)
+      return false;
+
+   double tp = 0.0;
+   if(InpTpMode == TP_FIXED_RR)
+     {
+      tp = (bullish ? entry + risk * InpTpRR : entry - risk * InpTpRR);
+     }
+   else
+     {
+      // target: opposite extreme of the trailing range (strong high/low)
+      double target = (bullish ? m_smc.StrongHigh() : m_smc.StrongLow());
+      bool   ok     = (bullish ? (target > entry + risk * InpMinRR)
+                               : (target < entry - risk * InpMinRR));
+
+      if(ok)
+         tp = target;
+      else
+        {
+         // fall back to the equilibrium level, then to a fixed RR
+         double eq = m_smc.Equilibrium();
+         if(bullish && eq > entry + risk * InpMinRR)
+            tp = eq;
+         else if(!bullish && eq > 0.0 && eq < entry - risk * InpMinRR)
+            tp = eq;
+         else
+            tp = (bullish ? entry + risk * MathMax(InpMinRR, InpTpRR)
+                          : entry - risk * MathMax(InpMinRR, InpTpRR));
+        }
+     }
+
+   double rr = (risk > 0.0 ? MathAbs(tp - entry) / risk : 0.0);
+   if(rr < InpMinRR)
+      return false;
+
+   //--- 6. assemble ---------------------------------------------
+   plan.signal     = (bullish ? SMC_SIGNAL_BUY : SMC_SIGNAL_SELL);
+   plan.entry      = SmcNormalizePrice(m_symbol, entry);
+   plan.stopLoss   = SmcNormalizePrice(m_symbol, sl);
+   plan.takeProfit = SmcNormalizePrice(m_symbol, tp);
+   plan.riskPoints = SmcPriceToPoints(m_symbol, risk);
+   plan.rr         = rr;
+   plan.valid      = true;
+
+   string zoneName = (plan.setup == SMC_SETUP_OB ? "OB" : "FVG");
+   if(useOb && hasOb)
+     {
+      bool isSwingOb = true;
+      LuxOrderBlock tmp;
+      if(m_smc.NearestOrderBlock(bias, close1, tmp, true) &&
+         MathAbs(tmp.barTime - ob.barTime) == 0)
+         isSwingOb = false;
+      zoneName = StringFormat("%s %s", (isSwingOb ? "Swing" : "Internal"), "OB");
+     }
+
+   plan.reason = StringFormat("%s %s | %s | RR %.2f%s",
+                              (ev.isChoch ? "CHoCH" : "BOS"),
+                              (bullish ? "Bullish" : "Bearish"),
+                              zoneName,
+                              rr,
+                              (InpUsePremiumDiscount
+                               ? (bullish ? " | discount" : " | premium")
+                               : ""));
+
+   ENUM_ORDER_TYPE type = (bullish ? ORDER_TYPE_BUY_LIMIT : ORDER_TYPE_SELL_LIMIT);
+   if(!CSmcRisk::ValidateStops(m_symbol, type, plan.entry, plan.stopLoss, plan.takeProfit))
+     {
+      plan.valid  = false;
+      plan.reason = "Invalid stops for broker constraints";
+     }
+
+   return plan.valid;
+  }
+
+//+------------------------------------------------------------------+
+//| Public evaluation: newest fresh swing event wins                  |
 //+------------------------------------------------------------------+
 bool CSmcStrategy::Evaluate(SMC_TradePlan &plan)
   {
@@ -164,169 +284,18 @@ bool CSmcStrategy::Evaluate(SMC_TradePlan &plan)
    plan.setup  = SMC_SETUP_NONE;
    plan.reason = "";
 
-   if(m_symbol == "" || m_atr <= 0.0)
+   if(m_atr <= 0.0)
       return false;
 
-   //--- 1. structure must have produced a recent event ------------
-   SMC_StructureEvent ev;
-   if(!m_structure.LastEvent(ev))
+   LuxEvent swingEvent;
+   if(!m_smc.LastEvent(swingEvent, false))
       return false;
 
-   if(InpRequireChoch && ev.event != SMC_EVENT_CHOCH)
+   int maxBars = (InpMaxEventBars > 0 ? InpMaxEventBars : 30);
+   if(!m_smc.EventFresh(swingEvent, maxBars))
       return false;
 
-   if(!m_structure.EventIsFresh(InpMaxZoneAge / 2 + 10))
-      return false;
-
-   //--- 2. direction from the event ------------------------------
-   ENUM_SMC_SIGNAL dir = SMC_SIGNAL_NONE;
-   if(ev.event == SMC_EVENT_CHOCH || ev.event == SMC_EVENT_BOS)
-      dir = (ev.trend == SMC_TREND_BULL ? SMC_SIGNAL_BUY : SMC_SIGNAL_SELL);
-
-   if(dir == SMC_SIGNAL_NONE)
-      return false;
-
-   //--- 3. liquidity sweep confirmation --------------------------
-   if(InpUseLiquiditySweep)
-     {
-      ENUM_SWEEP_SIDE sweep = m_liquidity.RecentSweep(InpLiquidityLookback / 2);
-      if(dir == SMC_SIGNAL_BUY && sweep == SWEEP_HIGH)
-         return false;   // high swept -> bearish intent, skip long
-      if(dir == SMC_SIGNAL_SELL && sweep == SWEEP_LOW)
-         return false;
-     }
-
-   //--- 4. entry zone (OB and/or FVG) ----------------------------
-   MqlRates rates[];
-   if(!SmcCopyRates(m_symbol, m_tf, 3, rates))
-      return false;
-
-   double close1 = rates[1].close;
-
-   SMC_OrderBlock   ob;
-   SMC_Fvg          fvg;
-   bool             hasOb = false, hasFvg = false;
-   bool             found = false;
-
-   if(dir == SMC_SIGNAL_BUY)
-      found = m_zones.FindBullEntry(close1, ob, fvg, hasOb, hasFvg);
-   else
-      found = m_zones.FindBearEntry(close1, ob, fvg, hasOb, hasFvg);
-
-   if(!found)
-      return false;
-
-   if(ZoneInvalidated(close1, dir == SMC_SIGNAL_BUY))
-      return false;
-
-   //--- 5. build entry, SL, TP ----------------------------------
-   plan.signal = dir;
-
-   if(hasOb && hasFvg)
-     {
-      // check overlap -> strongest setup
-      bool overlap = (ob.low <= fvg.upper && fvg.lower <= ob.high);
-      plan.setup = (overlap ? SMC_SETUP_BOTH : SMC_SETUP_OB);
-     }
-   else if(hasOb)
-      plan.setup = SMC_SETUP_OB;
-   else if(hasFvg)
-      plan.setup = SMC_SETUP_FVG;
-   else
-      return false;
-
-   // entry at the near edge of the deepest available zone
-   double entry = 0.0, zoneLow = 0.0, zoneHigh = 0.0;
-
-   if(dir == SMC_SIGNAL_BUY)
-     {
-      zoneLow  = (hasOb ? ob.low : DBL_MAX);
-      zoneHigh = (hasOb ? ob.high : -DBL_MAX);
-      if(hasFvg)
-        {
-         zoneLow  = MathMin(zoneLow, fvg.lower);
-         zoneHigh = MathMax(zoneHigh, fvg.upper);
-        }
-
-      // entry at the proximal edge (top of demand)
-      entry = zoneHigh;
-     }
-   else
-     {
-      zoneLow  = (hasOb ? ob.low : DBL_MAX);
-      zoneHigh = (hasOb ? ob.high : -DBL_MAX);
-      if(hasFvg)
-        {
-         zoneLow  = MathMin(zoneLow, fvg.lower);
-         zoneHigh = MathMax(zoneHigh, fvg.upper);
-        }
-
-      // entry at the proximal edge (bottom of supply)
-      entry = zoneLow;
-     }
-
-   // if the zone is already behind price, use market-at-close entry
-   if(dir == SMC_SIGNAL_BUY && entry > close1)
-      entry = close1;
-   if(dir == SMC_SIGNAL_SELL && entry < close1)
-      entry = close1;
-
-   double buffer = m_atr * InpSlBufferAtr;
-   double sl     = 0.0;
-
-   if(dir == SMC_SIGNAL_BUY)
-      sl = zoneLow - buffer;
-   else
-      sl = zoneHigh + buffer;
-
-   double risk = MathAbs(entry - sl);
-   if(risk < m_atr * 0.15)
-      return false;   // zone too tight to be tradeable
-
-   double tp = 0.0;
-   if(InpTpMode == TP_FIXED_RR)
-     {
-      tp = (dir == SMC_SIGNAL_BUY ? entry + risk * InpTpRR : entry - risk * InpTpRR);
-     }
-   else
-     {
-      double target = 0.0;
-      bool   hasTarget = (dir == SMC_SIGNAL_BUY
-                          ? m_liquidity.NextTargetAbove(entry, target)
-                          : m_liquidity.NextTargetBelow(entry, target));
-
-      if(hasTarget && MathAbs(target - entry) >= risk * InpMinRR)
-         tp = target;
-      else
-         tp = (dir == SMC_SIGNAL_BUY ? entry + risk * MathMax(InpMinRR, InpTpRR)
-                                     : entry - risk * MathMax(InpMinRR, InpTpRR));
-     }
-
-   double rr = (risk > 0.0 ? MathAbs(tp - entry) / risk : 0.0);
-   if(rr < InpMinRR)
-      return false;
-
-   plan.entry    = SmcNormalizePrice(m_symbol, entry);
-   plan.stopLoss = SmcNormalizePrice(m_symbol, sl);
-   plan.takeProfit = SmcNormalizePrice(m_symbol, tp);
-   plan.riskPoints = SmcPriceToPoints(m_symbol, risk);
-   plan.rr       = rr;
-   plan.valid    = true;
-   plan.reason   = StringFormat("%s %s | %s | RR %.2f",
-                               EnumToString(ev.event),
-                               (dir == SMC_SIGNAL_BUY ? "Bullish" : "Bearish"),
-                               (plan.setup == SMC_SETUP_OB   ? "OB" :
-                                plan.setup == SMC_SETUP_FVG  ? "FVG" : "OB+FVG"),
-                               rr);
-
-   ENUM_ORDER_TYPE type = (dir == SMC_SIGNAL_BUY ? ORDER_TYPE_BUY_LIMIT : ORDER_TYPE_SELL_LIMIT);
-   if(!CSmcRisk::ValidateStops(m_symbol, type, plan.entry, plan.stopLoss, plan.takeProfit))
-     {
-      plan.valid  = false;
-      plan.reason = "Invalid stops for broker constraints";
-     }
-
-   return plan.valid;
+   return TryBuildPlan(swingEvent, plan);
   }
 
 #endif // __SMC_STRATEGY_MQH__

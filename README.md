@@ -1,119 +1,113 @@
 # Exper-Advisor-SMC-V1
 
-Expert Advisor **MetaTrader 5 (MQL5)** berbasis **Smart Money Concepts (SMC)**.
+Expert Advisor **MetaTrader 5 (MQL5)** dengan inti strategi berupa **port langsung indikator Pine Script "Smart Money Concepts [LuxAlgo]"** ke MQL5, ditambah lapisan eksekusi trading (risiko, filter, multi-simbol, alert).
 
-Strategi menggabungkan empat konsep inti SMC:
-
-| Konsep | Modul | Fungsi |
-|---|---|---|
-| Market structure | `SMC_Structure.mqh` | Swing detection, HH/HL vs LH/LL, **BOS** & **CHoCH** |
-| Order Block | `SMC_Zones.mqh` | Candle terakhir sebelum displacement, filter mitigasi |
-| Fair Value Gap | `SMC_Zones.mqh` | Imbalance 3-candle, filter gap minimum (ATR) |
-| Liquidity | `SMC_Liquidity.mqh` | Equal high/low, **sweep** likuiditas, target TP berikutnya |
-
-Semua sinyal harus lolos **confluence**: struktur → zona OB/FVG → sweep likuiditas → RR minimum → filter spread/sesi → manajemen risiko ATR.
+> ⚠️ **Lisensi**: inti SMC adalah port dari © LuxAlgo, **CC BY-NC-SA 4.0** → wajib atribusi, **tidak untuk penggunaan komersial**, dan distribusi ulang harus memakai lisensi sama. Baca [`LICENSE-NOTICE.md`](LICENSE-NOTICE.md).
 
 ---
 
-## 1. Struktur Proyek
+## 1. Yang di-port dari Pine (bukan versi "mirip")
+
+| Fitur Pine | Baris logika asli | Implementasi MQL5 |
+|---|---|---|
+| `leg(size)` | `ta.highest/lowest(size)` vs high/low bar | `CSmcLuxAlgo::LegAt` |
+| `startOfNewLeg/Bullish/BearishLeg` | `ta.change(leg)` | pembandingan leg antar bar |
+| `pivot` UDT + `getCurrentStructure()` | update `currentLevel/lastLevel/crossed/barTime` | `UpdatePivots()` |
+| `displayStructure()` | `ta.crossover/crossunder(close, pivot)` + `crossed` flag | `DetectBreaks()` |
+| BOS vs CHoCH | `t_rend.bias == BEARISH ? CHOCH : BOS` | field `isChoch` pada `LuxEvent` |
+| `highVolatilityBar` + `parsedHigh/Low` | `(high-low) >= 2*volatility` → swap OHLC | array `m_parsedHigh/Low` |
+| `orderBlockFilter` | ATR(200) atau `ta.cum(ta.tr)/bar_index` | `InpLuxObFilter` |
+| `storeOrdeBlock()` | `slice(pivot.barIndex, bar_index)` → `indexof(max/min)` | `StoreOrderBlock()` |
+| `deleteOrderBlocks()` | mitigasi via `close` atau `high/low` | `MitigateOrderBlocks()` |
+| `drawFairValueGaps()` | `currentLow > last2High` + `barDeltaPercent > threshold` | blok FVG pada `Refresh()` |
+| `fairValueGapsThreshold` | `ta.cum(abs(delta%))/bar_index*2` | `m_cumDelta / m_barCount * 2` |
+| `deleteFairValueGaps()` | `low < bottom` / `high > top` | `MitigateFvgs()` |
+| `trailingExtremes` | `Strong/Weak High/Low` | `m_trailing` + `StrongHigh()/StrongLow()` |
+| Premium/Discount | `0.95/0.05` och `math.avg` | `PremiumTop()/DiscountBottom()/Equilibrium()` |
+| Equal High/Low | `abs(level-low[size]) < threshold*atr` | deteksi di `UpdatePivots()` |
+| Confluence filter | `high-max(close,open) > min(close,open)-low` | `InpLuxConfluenceFilter` |
+| Internal vs Swing | dua instance struktur (`len=5` dan `len=50`) | `m_internal` dan `m_swing` |
+
+**Urutan eksekusi per bar juga sama dengan Pine:** `getCurrentStructure()` → `displayStructure()` → `deleteFairValueGaps()` → `deleteOrderBlocks()` → `drawFairValueGaps()`.
+
+Yang **tidak** di-port (karena bukan inti sinyal): `plotcandle`, MTF levels (Daily/Weekly/Monthly), `alertcondition`, dan `xloc.bar_index` label positioning.
+
+## 2. Lapisan trading (karya proyek ini, bukan dari LuxAlgo)
+
+- **Entry**: sinyal swing `CHoCH`/`BOS` → zona entry = Swing/Internal **Order Block** (fallback **FVG**) → filter **premium/discount**.
+- **Risiko**: lot dari `InpRiskPercent`, cap `InpMaxLot`, cek step/min/max & margin, SL di luar zona + buffer ATR.
+- **TP**: `TP_LIQUIDITY` (strong high/low atau equilibrium) atau `TP_FIXED_RR`.
+- **Manajemen**: partial close di 1R, break-even 1R, trailing ATR, close saat CHoCH berlawanan, expiry pending order.
+- **Filter**: sesi London/NY, Jumat sore, spread, max posisi, 1 trade/simbol/hari.
+- **Multi-simbol**: satu EA di satu chart, memproses daftar simbol.
+
+## 3. Struktur Proyek
 
 ```
 MQL5/
-├── Experts/
-│   └── ExperAdvisorSMC/
-│       └── ExperAdvisorSMC_V1.mq5     ← EA utama (attach ke chart mana saja)
-├── Include/
-│   └── SMC/
-│       ├── SMC_Types.mqh              ← enum & struct bersama
-│       ├── SMC_Config.mqh             ← semua input parameter
-│       ├── SMC_Utils.mqh              ← ATR (cached), point/pip, logging, new-bar
-│       ├── SMC_Structure.mqh          ← swing, trend, BOS, CHoCH
-│       ├── SMC_Zones.mqh              ← Order Block & FVG
-│       ├── SMC_Liquidity.mqh          ← pool likuiditas, sweep, target
-│       ├── SMC_Risk.mqh               ← lot sizing, validasi SL/TP
-│       ├── SMC_Strategy.mqh           ← engine confluence → trade plan
-│       ├── SMC_Trade.mqh              ← eksekusi, trailing, break-even
-│       ├── SMC_Alerts.mqh             ← popup/push/sound
-│       └── SMC_ChartDraw.mqh          ← gambar OB/FVG/swing di chart
-└── Presets/
-    ├── XAUUSD_M15.set
-    ├── EURUSD_M15.set
-    └── BTCUSD_H1.set
+├── Experts/ExperAdvisorSMC/ExperAdvisorSMC_V1.mq5   ← EA utama
+├── Include/SMC/
+│   ├── SMC_LuxAlgo.mqh      ★ port engine SMC (LuxAlgo)
+│   ├── SMC_ChartDraw.mqh    ★ visual ala LuxAlgo
+│   ├── SMC_Strategy.mqh     ★ sinyal trading dari zona port
+│   ├── SMC_Risk.mqh           sizing & validasi stop
+│   ├── SMC_Trade.mqh          eksekusi & manajemen posisi
+│   ├── SMC_Config.mqh         semua input parameter
+│   ├── SMC_Utils.mqh          helper (ATR cache, point, new bar)
+│   ├── SMC_Alerts.mqh         alert popup/push/sound
+│   └── SMC_Types.mqh          enum & struct bersama
+└── Presets/  XAUUSD_M15.set · EURUSD_M15.set · BTCUSD_H1.set
 ```
 
-## 2. Instalasi
+★ = memuat kode turunan LuxAlgo (CC BY-NC-SA 4.0).
 
-1. Buka MetaTrader 5 → **File ▸ Open Data Folder**.
-2. Copy folder `MQL5/Experts/ExperAdvisorSMC` → `<Terminal Data>/MQL5/Experts/`.
-3. Copy folder `MQL5/Include/SMC` → `<Terminal Data>/MQL5/Include/SMC/`.
-4. Copy file `.set` dari `MQL5/Presets/` → `<Terminal Data>/MQL5/Presets/`.
-5. Buka **MetaEditor** (F4), buka `ExperAdvisorSMC_V1.mq5`, tekan **F7** (Compile).
-6. Kembali ke MT5, refresh Navigator, drag EA ke chart, centang **Allow Algo Trading**.
+## 4. Instalasi
 
-> Alternatif: simpan repo ini di dalam folder `MQL5` terminal sehingga path `Include/SMC/...` langsung valid.
+1. MT5 → **File ▸ Open Data Folder**.
+2. Copy `MQL5/Experts/ExperAdvisorSMC` → `<Data>/MQL5/Experts/`.
+3. Copy `MQL5/Include/SMC` → `<Data>/MQL5/Include/SMC/`.
+4. Copy `MQL5/Presets/*.set` → `<Data>/MQL5/Presets/`.
+5. MetaEditor (F4) → buka `ExperAdvisorSMC_V1.mq5` → **F7** compile.
+6. Di MT5: drag EA ke chart, centang **Allow Algo Trading**, load preset.
 
-## 3. Cara Kerja Sinyal
+## 5. Setelan Awal yang Disarankan
 
-**Langkah evaluasi (per bar tertutup, per simbol):**
+| Parameter | XAUUSD M15 | EURUSD M15 | BTCUSD H1 |
+|---|---|---|---|
+| `InpLuxSwingLength` | 50 | 50 | 50 |
+| `InpLuxInternalLength` | 5 | 5 | 5 |
+| `InpRequireChoch` | true | true | true |
+| `InpUsePremiumDiscount` | true | true | true |
+| `InpRiskPercent` | 0.75 | 1.0 | 0.5 |
+| `InpMinRR` | 2.0 | 2.0 | 2.5 |
+| `InpSlBufferAtr` | 0.45 | 0.35 | 0.6 |
+| `InpMaxSpreadPoints` | 45 | 20 | 200 |
 
-1. **Struktur** — deteksi swing (`InpSwingLookback` bar kiri/kanan), klasifikasi tren dari urutan HH/HL vs LH/LL.
-2. **Event** — bar terakhir close menembus swing terakhir:
-   - searah tren → **BOS** (kontinuasi)
-   - melawan tren → **CHoCH** (potensi reversal)
-   - jika `InpRequireChoch = true`, hanya CHoCH yang dipakai.
-3. **Liquidity sweep** — cek wick yang menyapu high/low sebelumnya lalu close balik (stop hunt). Sweep berlawanan arah membatalkan setup.
-4. **Zona entry** — OB demand/supply dan FVG bearish/bullish yang belum mitigated, berumur ≤ `InpMaxZoneAge`.
-5. **Entry** — limit order di proximal edge zona. Bila OB dan FVG overlap → setup `OB+FVG` (paling kuat).
-6. **Risk** — SL di luar batas zona + `InpSlBufferAtr × ATR`; TP di liquidity pool berikutnya (`TP_LIQUIDITY`) atau fixed `InpTpRR` (`TP_FIXED_RR`). Minimal `InpMinRR`.
-7. **Eksekusi** — lot dari `InpRiskPercent` equity, dibatasi `InpMaxLot`, margin, dan `SYMBOL_VOLUME_STEP`.
+Cocokkan dengan indikator LuxAlgo di TradingView: set **swingsLength = 50**, **internal = 5**, **Equal HL bars = 3**, **threshold = 0.1**, **OB filter = Atr**, **Mitigation = High/Low**. Bila label BOS/CHoCH di MT5 dan TradingView berbeda, biasanya karena **timezone/close bar** atau broker punya bar historis berbeda — cek di TF M15 dengan data ≥ 1500 bar.
 
-**Manajemen posisi:** break-even di 1R, trailing ATR setelah `InpTrailStartR`, close otomatis saat CHoCH berlawanan, pending order kedaluwarsa setelah `InpPendingExpiryHours`.
+## 6. Backtest
 
-## 4. Parameter Penting
+1. **Ctrl+R** → pilih `ExperAdvisorSMC_V1`, satu simbol per run.
+2. `InpSymbols` = simbol yang diuji, `InpSignalTF` = timeframe uji.
+3. Model **Every tick based on real ticks**, deposit ≥ $1.000.
+4. Optimasi: `InpLuxSwingLength` (20–80), `InpLuxInternalLength` (3–10), `InpSlBufferAtr` (0.2–0.8), `InpMinRR` (1.5–3.0).
+5. `OnTester()` = `profit / relative DD` dengan penalti bila trade < 20.
 
-| Parameter | Default | Keterangan |
-|---|---|---|
-| `InpSymbols` | `XAUUSD,EURUSD,BTCUSD` | Multi-simbol, pisahkan koma. Simbol tak dikenal broker otomatis di-skip |
-| `InpSignalTF` | `PERIOD_M15` | Timeframe sinyal (M15/H1/H4) |
-| `InpSwingLookback` | `5` | Sensitivitas swing (kecil = lebih banyak sinyal) |
-| `InpRequireChoch` | `true` | `false` = BOS juga boleh entry |
-| `InpMinDisplacement` | `1.2` | Kekuatan displacement pembentuk OB (× ATR) |
-| `InpUseLiquiditySweep` | `true` | Wajibkan sweep likuiditas |
-| `InpRiskPercent` | `1.0` | Risiko per trade (% equity) |
-| `InpMinRR` | `2.0` | RR minimum yang diterima |
-| `InpTpMode` | `TP_LIQUIDITY` | Target TP |
-| `InpUseLimitOrders` | `true` | `false` = market entry |
-| `InpMaxOpenPositions` | `3` | Batas posisi bersamaan (semua simbol) |
-| `InpOneTradePerSymbolDay` | `true` | Batasi 1 trade/simbol/hari |
-| `InpUseSessions` | `true` | London 07–11 & New York 12–16 (server time) |
+## 7. Catatan & Batasan
 
-> ⚠️ Jam sesi memakai **waktu server broker**. Sesuaikan `InpLondonStart` dll. jika server bukan GMT+2/+3.
+- `InpLuxScanBars = 1500` berarti setiap refresh memproses 1500 bar. Di M15 itu ~15 hari; naikkan bila ingin zona lebih tua, tapi biaya CPU naik.
+- FVG LuxAlgo asli mendukung **timeframe berbeda**; port ini memakai timeframe chart/`InpSignalTF` saja.
+- Mitigasi OB memakai close/high/low bar berjalan (sama seperti Pine), sehingga OB bisa hilang di bar yang sama saat harga menembusnya.
+- EA tidak menggambar ulang candle berwarna (`plotcandle` tidak di-port).
 
-## 5. Backtest (Strategy Tester)
+## 8. Roadmap
 
-1. **Ctrl+R** → pilih `ExperAdvisorSMC_V1`.
-2. Simbol: **satu simbol per backtest** (mis. XAUUSD). Multi-simbol tidak didukung Mode "Every tick" standar.
-3. Set `InpSymbols` = simbol yang diuji.
-4. Model: **Every tick based on real ticks**, deposit min. $1.000, leverage sesuai broker.
-5. Optimasi: `InpSwingLookback` (3–8), `InpMinDisplacement` (0.8–2.0), `InpSlBufferAtr` (0.2–0.8), `InpTpRR`.
-
-`OnTester()` memberi skor `profit / relative DD`, dinormalisasi jumlah trade — hindari hasil dengan < 20 trade.
-
-## 6. Catatan Risiko
-
-- EA ini **belum di-backtest pada data broker Anda**. Selalu uji demo ≥ 1 bulan sebelum live.
-- SMC bersifat subjektif; parameter hasil tuning satu pair belum tentu cocok untuk pair lain.
-- Slippage/spread saat news bisa melewati SL. Gunakan `InpUseSpreadFilter` dan hindari akun dengan spread lebar.
-- Tidak ada jaminan profit. Gunakan risiko ≤ 1% per trade.
-
-## 7. Roadmap V2
-
-- [ ] Multi-timeframe bias (HTF H4/D1 dikonfirmasi LTF M15)
-- [ ] News filter otomatis (calendar MQL5)
-- [ ] Partial close di 1R / 2R
-- [ ] Panel dashboard on-chart (status per simbol)
-- [ ] Unit test logika struktur dengan data CSV
+- [x] Port struktur + OB + FVG + EQH/EQL + premium/discount
+- [x] Visual chart ala LuxAlgo
+- [ ] MTF levels (Daily/Weekly/Monthly) seperti Pine
+- [ ] Panel dashboard multi-simbol
+- [ ] News filter otomatis
 
 ---
 
-Lisensi: gunakan sesuai kebutuhan pribadi. Dikembangkan di branch `arena/597b81a4-exper-advisor-smc-v1`.
+Dikembangkan di branch `arena/597b81a4-exper-advisor-smc-v1`.

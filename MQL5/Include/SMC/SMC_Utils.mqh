@@ -20,18 +20,6 @@ double SmcPoint(const string symbol)
   }
 
 //+------------------------------------------------------------------+
-//| Pip size (10 points on 3/5-digit quotes, else 1 point)            |
-//+------------------------------------------------------------------+
-double SmcPip(const string symbol)
-  {
-   int digits = (int)SymbolInfoInteger(symbol, SYMBOL_DIGITS);
-   double pt  = SmcPoint(symbol);
-   if(digits == 3 || digits == 5)
-      return pt * 10.0;
-   return pt;
-  }
-
-//+------------------------------------------------------------------+
 //| Cached indicator handles (ATR is requested on every tick)        |
 //+------------------------------------------------------------------+
 string   g_atrKeys[];

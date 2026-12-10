@@ -2,9 +2,11 @@
 //|                                        ExperAdvisorSMC_V1.mq5    |
 //|                    Exper-Advisor-SMC-V1  (MQL5 Expert Advisor)   |
 //|                                                                  |
-//|  Smart Money Concepts strategy: market structure (BOS/CHoCH),    |
-//|  order blocks, fair value gaps, liquidity sweeps, confluence     |
-//|  based entries with ATR risk management.                          |
+//|  Strategy core = MQL5 port of "Smart Money Concepts [LuxAlgo]"    |
+//|  (Pine v5, (c) LuxAlgo, CC BY-NC-SA 4.0): swing/internal         |
+//|  structure, BOS/CHoCH, order blocks, fair value gaps, EQH/EQL,    |
+//|  premium/discount. Trading layer adds risk management, filters,   |
+//|  multi-symbol execution and alerts.                              |
 //|                                                                  |
 //|  Attach to ANY chart. Symbols are taken from the InpSymbols      |
 //|  input (comma separated) so the EA can trade several markets.    |
@@ -17,13 +19,14 @@
 #include <SMC/SMC_Config.mqh>
 #include <SMC/SMC_Types.mqh>
 #include <SMC/SMC_Utils.mqh>
+#include <SMC/SMC_LuxAlgo.mqh>
 #include <SMC/SMC_Strategy.mqh>
 #include <SMC/SMC_Trade.mqh>
 #include <SMC/SMC_Alerts.mqh>
 #include <SMC/SMC_ChartDraw.mqh>
 
 //--- globals -------------------------------------------------------
-CSmcStrategy    g_strategies[];
+CSmcStrategy   *g_strategies[];   // pointers: class objects cannot be resized in-place
 CSmcTrade       g_trade;
 CSmcChartDraw    g_draw;
 SMC_SymbolState g_states[];
@@ -47,7 +50,9 @@ bool InitSymbols(void)
    for(int i = 0; i < g_symbolCount; i++)
      {
       string sym = g_symbols[i];
-      if(!g_strategies[i].Init(sym, InpSignalTF))
+
+      g_strategies[i] = new CSmcStrategy();
+      if(g_strategies[i] == NULL || !g_strategies[i].Init(sym, InpSignalTF))
         {
          PrintFormat("[SMC] ERROR: failed to init strategy for %s", sym);
          return false;
@@ -72,15 +77,19 @@ void ProcessSymbol(const int index)
   {
    string sym = g_states[index].symbol;
 
+   if(g_strategies[index] == NULL)
+      return;
+
    if(!g_strategies[index].Refresh())
       return;
 
    // structure flip -> protective close
    if(InpCloseOnOppositeChoch)
      {
-      SMC_StructureEvent ev;
-      if(g_strategies[index].Structure().LastEvent(ev) && ev.event == SMC_EVENT_CHOCH)
-         g_trade.CloseAllOnOppositeSignal(sym, ev.trend);
+      CSmcLuxAlgo *core = g_strategies[index].Smc();
+      LuxEvent ev;
+      if(core != NULL && core.LastEvent(ev, false) && ev.isChoch)
+         g_trade.CloseAllOnOppositeSignal(sym, (ev.bias == LUX_BULLISH ? SMC_TREND_BULL : SMC_TREND_BEAR));
      }
 
    if(!InpAllowNewTrades || !g_tradingAllowed)
@@ -117,11 +126,11 @@ void ProcessSymbol(const int index)
   }
 
 //+------------------------------------------------------------------+
-//| Update visual zones for the chart symbol                         |
+//| Redraw the chart for the attached symbol                         |
 //+------------------------------------------------------------------+
 void UpdateChart(void)
   {
-   if(!InpDrawZones && !InpDrawStructure)
+   if(!InpDrawZones && !InpDrawStructure && !InpDrawPremiumDiscount)
       return;
 
    for(int i = 0; i < g_symbolCount; i++)
@@ -129,20 +138,11 @@ void UpdateChart(void)
       if(g_states[i].symbol != _Symbol)
          continue;
 
-      CSmcStrategy *s = GetPointer(g_strategies[i]);
+      CSmcLuxAlgo *core = g_strategies[i].Smc();
+      if(core == NULL)
+         continue;
 
-      SMC_OrderBlock obs[];
-      SMC_Fvg        fvgs[];
-      SMC_Swing      swings[];
-      SMC_StructureEvent ev;
-
-      s->Zones().GetOrderBlocks(obs);
-      s->Zones().GetFvgs(fvgs);
-      s->Structure().GetSwings(swings);
-      s->Structure().LastEvent(ev);
-
-      g_draw.DrawZones(_Symbol, InpSignalTF, obs, fvgs);
-      g_draw.DrawStructure(_Symbol, InpSignalTF, swings, ev);
+      g_draw.Redraw(_Symbol, InpSignalTF, core);
      }
   }
 
@@ -181,6 +181,16 @@ void OnDeinit(const int reason)
   {
    g_draw.Clear();
    SmcReleaseAtrHandles();
+
+   for(int i = 0; i < ArraySize(g_strategies); i++)
+     {
+      if(g_strategies[i] != NULL)
+        {
+         delete g_strategies[i];
+         g_strategies[i] = NULL;
+        }
+     }
+   ArrayResize(g_strategies, 0);
    PrintFormat("[SMC] stopped (reason %d)", reason);
   }
 
