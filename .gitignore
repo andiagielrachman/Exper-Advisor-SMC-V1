@@ -1,0 +1,16 @@
+# MetaTrader build output
+*.ex5
+*.mqproj
+*.log
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Local backtest output
+**/Tester/
+*.htm
+*.html
+*.set.bak
