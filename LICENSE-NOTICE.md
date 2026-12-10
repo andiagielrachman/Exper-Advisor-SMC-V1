@@ -1,5 +1,22 @@
 # Lisensi & Atribusi
 
+## 0. Status pemakaian proyek ini
+
+Proyek ini dibuat dan digunakan untuk **keperluan pribadi, non-komersial**:
+tidak dijual, tidak disewakan, tidak dijadikan produk/layanan berbayar, dan
+tidak dibagikan sebagai produk kepada pihak lain.
+
+Konsekuensi praktis:
+
+- **NC** terpenuhi — pemakaian pribadi selalu diizinkan oleh lisensi.
+- **BY** tetap dipatuhi — header atribusi LuxAlgo dipertahankan di dalam kode.
+- **SA** belum aktif — kewajiban berbagi dengan lisensi sama hanya muncul bila
+  kode ini **didistribusikan ulang**. Jika suatu saat dibagikan (gratis maupun
+  tidak), hasilnya wajib tetap CC BY-NC-SA 4.0 dengan atribusi yang sama.
+
+Jika status pemakaian berubah menjadi komersial, bagian turunan LuxAlgo harus
+diganti/di-port ulang dari sumber berlisensi komersial.
+
 ## 1. Bagian yang berasal dari LuxAlgo
 
 File berikut adalah **port (adaptasi) ke MQL5** dari indikator Pine Script v5:
